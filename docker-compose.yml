@@ -1,0 +1,169 @@
+services:
+  # ─────────────── Infrastructure ───────────────
+  db:
+    image: timescale/timescaledb:latest-pg16
+    environment:
+      POSTGRES_USER: pingu
+      POSTGRES_PASSWORD: pingu_secret
+      POSTGRES_DB: pingu  # default db; init script creates the others
+    volumes:
+      - db_data:/var/lib/postgresql/data
+      - ./backend/init_db:/docker-entrypoint-initdb.d:ro
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pingu"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  rabbitmq:
+    image: rabbitmq:3.13-management
+    environment:
+      RABBITMQ_DEFAULT_USER: pingu
+      RABBITMQ_DEFAULT_PASS: pingu_secret
+    ports:
+      - "5672:5672"
+      - "15672:15672"  # Management UI → http://localhost:15672
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # ─────────────── Application Services ───────────────
+  gateway:
+    build:
+      context: ./backend/gateway
+    ports:
+      - "8000:8000"
+    environment:
+      DATABASE_URL: postgresql://pingu:pingu_secret@db/pingu_auth
+      REDIS_URL: redis://redis:6379
+      MONITOR_CONFIG_URL: http://monitor_config:8001
+      METRICS_URL: http://metrics:8002
+      ALERTING_URL: http://alerting:8003
+      JWT_SECRET: ${JWT_SECRET:-change_me_in_production}
+      JWT_ALGORITHM: HS256
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+      RAZORPAY_KEY_ID: ${RAZORPAY_KEY_ID:-}
+      RAZORPAY_KEY_SECRET: ${RAZORPAY_KEY_SECRET:-}
+      RAZORPAY_WEBHOOK_SECRET: ${RAZORPAY_WEBHOOK_SECRET:-}
+      FRONTEND_URL: ${FRONTEND_URL:-http://localhost:3000}
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  monitor_config:
+    build:
+      context: ./backend/monitor_config
+    ports:
+      - "8001:8001"
+    environment:
+      DATABASE_URL: postgresql://pingu:pingu_secret@db/pingu_config
+      REDIS_URL: redis://redis:6379
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+
+  scheduler:
+    build:
+      context: ./backend/scheduler
+    environment:
+      RABBITMQ_URL: amqp://pingu:pingu_secret@rabbitmq/
+      REDIS_URL: redis://redis:6379
+      MONITOR_CONFIG_URL: http://monitor_config:8001
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      monitor_config:
+        condition: service_started
+    restart: unless-stopped
+
+  executor:
+    build:
+      context: ./backend/executor
+    environment:
+      RABBITMQ_URL: amqp://pingu:pingu_secret@rabbitmq/
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    cap_add:
+      - NET_RAW  # Required for ICMP probes only
+    deploy:
+      replicas: 2  # Scale with: docker compose up --scale executor=N
+    restart: unless-stopped
+
+  metrics:
+    build:
+      context: ./backend/metrics
+    ports:
+      - "8002:8002"
+    environment:
+      DATABASE_URL: postgresql://pingu:pingu_secret@db/pingu_metrics
+      RABBITMQ_URL: amqp://pingu:pingu_secret@rabbitmq/
+    depends_on:
+      db:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    restart: unless-stopped
+
+  alerting:
+    build:
+      context: ./backend/alerting
+    ports:
+      - "8003:8003"
+    environment:
+      DATABASE_URL: postgresql://pingu:pingu_secret@db/pingu_alerting
+      RABBITMQ_URL: amqp://pingu:pingu_secret@rabbitmq/
+      REDIS_URL: redis://redis:6379
+      MONITOR_CONFIG_URL: http://monitor_config:8001
+      GATEWAY_URL: http://gateway:8000
+    depends_on:
+      db:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  notification:
+    build:
+      context: ./backend/notification
+    environment:
+      RABBITMQ_URL: amqp://pingu:pingu_secret@rabbitmq/
+      REDIS_URL: redis://redis:6379
+      MONITOR_CONFIG_URL: http://monitor_config:8001
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
+      SMTP_FROM: ${SMTP_FROM:-noreply@pingu.app}
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  db_data:
